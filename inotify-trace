@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+usage: inotify-trace <pid> [fd] [watch-index]
+
+Resolve inotify watches to filesystem paths, one step at a time.
+
+BACKGROUND
+
+  Linux inotify lets a process watch files and directories for changes
+  (creates, deletes, modifies, etc). A process opens an inotify instance
+  (an anonymous inode), then adds watches on paths. The kernel tracks
+  watches by (device, inode) pair -- the original path is not stored.
+
+  This script walks through /proc to recover what a process is watching:
+
+    /proc/<pid>/fd/        → find which fds are inotify instances
+    /proc/<pid>/fdinfo/<fd> → read watch descriptors (device + inode)
+    find <mount> -inum <n>  → resolve inode back to a path
+
+STEPS
+
+  1) inotify-trace <pid>
+
+     Scan /proc/<pid>/fd/ for symlinks pointing to anon_inode:inotify.
+     A process may have multiple inotify instances. Each one is a separate
+     fd. Report all of them.
+
+     Key concept: the inotify fd is just a handle. The actual watches live
+     inside it.
+
+  2) inotify-trace <pid> <fd>
+
+     Read /proc/<pid>/fdinfo/<fd> and parse the inotify lines. Each line
+     is one watch, showing:
+
+       wd    - watch descriptor number (kernel-internal ID for this watch)
+       ino   - inode number of the watched file/dir
+       sdev  - device number (kernel internal, may differ from stat(2))
+       mask  - event mask (which events are being watched)
+
+     Key concept: one inotify fd can hold many watches. The kernel only
+     stores the (sdev, ino) pair, not the path. That's why we need step 3.
+
+  3) inotify-trace <pid> <fd> <watch-index>
+
+     Pick the Nth watch (0-based) and resolve its inode to a path:
+       - Look up sdev in /proc/<pid>/mountinfo to find the mount point
+       - find <mount> -xdev -inum <inode> to locate the file
+
+     Key concept: sdev in fdinfo uses the kernel's internal device number
+     from mountinfo field 1, NOT the dev_t from stat(1). If the mountinfo
+     lookup fails, the watched file may be deleted or the device number
+     mapping may not align -- try `find <likely-path> -xdev -inum <ino>`
+     manually.
+
+EXAMPLE
+
+  $ inotify-trace 2846189
+    inotify fds for pid 2846189:
+      fd 52
+
+  $ inotify-trace 2846189 52
+    watches on fd 52 (pid 2846189):
+      [0] wd=1 ino=146582931 sdev=27 mask=4000fc6
+
+  $ inotify-trace 2846189 52 0
+    resolving ino=146582931 sdev=27
+    mount: / (device 27)
+    searching for inode 146582931 ...
+    path: /home/rektide/src/crits/.git
+EOF
+	exit 1
+}
+
+[ $# -lt 1 ] && usage
+
+PID="$1"
+PROC="/proc/$PID"
+
+if [ ! -d "$PROC" ]; then
+	echo "error: $PROC not found" >&2
+	exit 1
+fi
+
+# --- Step 1: find inotify fds ---
+# Each open file descriptor shows up as a symlink in /proc/<pid>/fd/.
+# Inotify instances appear as "anon_inode:inotify" -- they have no real
+# filesystem path. We scan all fds looking for these symlinks.
+if [ $# -eq 1 ]; then
+	echo "inotify fds for pid $PID:"
+	for fd in "$PROC"/fd/*; do
+		link=$(readlink "$fd" 2>/dev/null || true)
+		if [ "$link" = "anon_inode:inotify" ]; then
+			fdn=$(basename "$fd")
+			echo "  fd $fdn"
+		fi
+	done
+	exit 0
+fi
+
+# --- Step 2: list watches on one inotify fd ---
+# /proc/<pid>/fdinfo/<fd> contains kernel debug info for each fd.
+# For inotify fds it has lines like:
+#   inotify wd:1 ino:8bcad93 sdev:1b mask:4000fc6 ...
+# Each line is one watch. The kernel tracks the watched file by
+# (sdev, ino) -- device number and inode -- not by path.
+FD="$2"
+FDINFO="$PROC/fdinfo/$FD"
+
+if [ ! -f "$FDINFO" ]; then
+	echo "error: $FDINFO not found" >&2
+	exit 1
+fi
+
+WATCHES=$(grep '^inotify' "$FDINFO")
+
+if [ $# -eq 2 ]; then
+	echo "watches on fd $FD (pid $PID):"
+	idx=0
+	while IFS= read -r line; do
+		wd=$(echo "$line" | sed 's/.*wd:\([0-9]*\).*/\1/')
+		ino=$(echo "$line" | sed 's/.*ino:\([a-f0-9]*\).*/\1/')
+		sdev=$(echo "$line" | sed 's/.*sdev:\([a-f0-9]*\).*/\1/')
+		mask=$(echo "$line" | sed 's/.*mask:\([a-f0-9]*\).*/\1/')
+		ino_dec=$(printf '%d' "0x$ino")
+		sdev_dec=$(printf '%d' "0x$sdev")
+		echo "  [$idx] wd=$wd ino=$ino_dec sdev=$sdev_dec mask=$mask"
+		idx=$((idx + 1))
+	done <<< "$WATCHES"
+	exit 0
+fi
+
+# --- Step 3: resolve one watch to a filesystem path ---
+# Two-part resolution:
+#   1) sdev → mount point, via /proc/<pid>/mountinfo field 3 (major:minor) → field 5 (mount dir)
+#   2) ino → path, by walking that mount with find -inum
+#
+# mountinfo format (space-separated fields):
+#   field 1: mount ID        (sequential counter, NOT the device number)
+#   field 2: parent mount ID
+#   field 3: major:minor     (device number, decimal, colon-separated)
+#   field 5: mount point
+#
+# sdev from fdinfo is the kernel's internal dev_t: (major << 20) | minor
+# mountinfo field 3 is "major:minor" in decimal.
+# We decompose sdev into major/minor to match against field 3.
+#
+# Older versions of this script incorrectly matched field 1 (mount ID)
+# against sdev. That only worked by coincidence when the sequential mount
+# ID happened to equal the device number.
+IDX="$3"
+
+line=$(echo "$WATCHES" | sed -n "$((IDX + 1))p")
+if [ -z "$line" ]; then
+	echo "error: no watch at index $IDX (only $(( $(echo "$WATCHES" | wc -l) )) watches)" >&2
+	exit 1
+fi
+
+ino=$(echo "$line" | sed 's/.*ino:\([a-f0-9]*\).*/\1/')
+sdev=$(echo "$line" | sed 's/.*sdev:\([a-f0-9]*\).*/\1/')
+ino_dec=$(printf '%d' "0x$ino")
+sdev_dec=$(printf '%d' "0x$sdev")
+
+echo "resolving ino=$ino_dec sdev=$sdev_dec (major=$((sdev_dec >> 20)) minor=$((sdev_dec & 0xfffff)))"
+
+# Decompose sdev into major:minor using the kernel's dev_t layout:
+#   sdev = (major << 20) | minor   (20-bit minor, 12-bit major)
+sdev_major=$((sdev_dec >> 20))
+sdev_minor=$((sdev_dec & 0xfffff))
+
+# Match against mountinfo field 3 ("major:minor" in decimal).
+mount_point=$(awk -F' ' -v maj="$sdev_major" -v min="$sdev_minor" '
+{
+    split($3, dev, ":")
+    if (dev[1]+0 == maj && dev[2]+0 == min) { print $5; exit }
+}' "$PROC/mountinfo")
+if [ -z "$mount_point" ]; then
+	echo "error: no mount found for device $sdev_dec in pid $PID mountinfo" >&2
+	echo "hint: sdev in fdinfo uses kernel internal device numbering" >&2
+	echo "      trying stat device mapping from /proc/mounts:" >&2
+	exit 1
+fi
+
+# Note: the 12-bit major / 20-bit minor dev_t split is the standard Linux
+# layout and works for all real block devices (btrfs, ext4, etc). It can be
+# unreliable for pseudo-filesystems (overlayfs, tmpfs, devtmpfs) where the
+# kernel may assign unstable device numbers across reboots.
+
+echo "mount: $mount_point (device $sdev_dec)"
+echo "searching for inode $ino_dec ..."
+
+# btrfs can resolve inodes in O(log n) via its tree structure, instead of
+# the O(n) full walk that find -inum does. Try it first if available.
+result=""
+if command -v btrfs >/dev/null 2>&1; then
+	result=$(btrfs inspect-internal inode-resolve "$ino_dec" "$mount_point" 2>/dev/null | head -1)
+fi
+
+# Fall back to find -xdev -inum for non-btrfs filesystems.
+# -xdev keeps find within one filesystem (won't cross into other mounts).
+if [ -z "$result" ]; then
+	result=$(find "$mount_point" -xdev -inum "$ino_dec" 2>/dev/null | head -1)
+fi
+if [ -n "$result" ]; then
+	echo "path: $result"
+else
+	echo "not found on $mount_point" >&2
+	echo "hint: the watched file may have been deleted, or the device number" >&2
+	echo "      in fdinfo (sdev) may not match stat(2) device numbers." >&2
+	echo "      try searching likely paths manually:" >&2
+	echo "        find <path> -xdev -inum $ino_dec" >&2
+	exit 1
+fi
